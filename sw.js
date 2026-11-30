@@ -1,5 +1,5 @@
 // Traço — service worker: guarda o app para funcionar offline.
-const CACHE = 'traco-v2';
+const CACHE = 'traco-v3';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png'];
 

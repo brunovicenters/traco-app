@@ -337,7 +337,7 @@ el.handles.forEach(hd => {
   hd.addEventListener('pointerdown', e => { e.stopPropagation(); hd.setPointerCapture(e.pointerId); last = { x: e.clientX, y: e.clientY }; });
   hd.addEventListener('pointermove', e => {
     if (!last) return;
-    S.corners[i] = [S.corners[i][0] + e.clientX - last.x, S.corners[i][1] + e.clientY - last.y];
+    S.corners[i] = [clamp(S.corners[i][0] + e.clientX - last.x, 12, innerWidth - 12), clamp(S.corners[i][1] + e.clientY - last.y, 12, innerHeight - 12)];
     last = { x: e.clientX, y: e.clientY }; applyTransform(); markDirty();
   });
   const up = () => { last = null; };
@@ -473,7 +473,14 @@ $$('.sheet input[type=range]').forEach(inp => {
 });
 const unpeek = () => $$('.sheet.peek').forEach(s => { s.classList.remove('peek'); s.querySelectorAll('.live').forEach(r => r.classList.remove('live')); });
 addEventListener('pointerup', unpeek); addEventListener('pointercancel', unpeek);
-$('#perspective').addEventListener('change', e => el.trace.classList.toggle('persp', e.target.checked));
+function setPersp(on) {
+  $('#perspective').checked = on;
+  if (on) closeSheets();
+  el.trace.classList.toggle('persp', on);
+}
+$('#perspective').addEventListener('change', e => setPersp(e.target.checked));
+$('#perspDone').onclick = () => { setPersp(false); toast('Perspectiva ajustada', 1200); };
+$('#perspReset').onclick = () => { fitCorners(); applyTransform(); markDirty(); };
 $('#rotBtn').onclick = rotate90;
 $('#resetBtn').onclick = () => { fitCorners(); applyTransform(); markDirty(); };
 
