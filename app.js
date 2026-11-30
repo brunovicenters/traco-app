@@ -11,8 +11,12 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 let dbPromise;
 function openDB() {
   if (!dbPromise) dbPromise = new Promise((res, rej) => {
-    const r = indexedDB.open('traco', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('projects', { keyPath: 'id' });
+    const r = indexedDB.open('traco', 2);
+    r.onupgradeneeded = () => {
+      const db = r.result;
+      if (!db.objectStoreNames.contains('projects')) db.createObjectStore('projects', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('frames')) db.createObjectStore('frames'); // chave: [sessão, índice]
+    };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
   });
@@ -24,6 +28,23 @@ const DB = {
   all: async () => req((await store('readonly')).getAll()),
   put: async p => req((await store('readwrite')).put(p)),
   del: async id => req((await store('readwrite')).delete(id)),
+};
+/* Fotos do time-lapse ficam no armazenamento, não na RAM */
+async function fstore(mode) { return (await openDB()).transaction('frames', mode).objectStore('frames'); }
+const range = s => IDBKeyRange.bound([s, 0], [s, Infinity]);
+const Frames = {
+  put: async (s, i, blob) => req((await fstore('readwrite')).put(blob, [s, i])),
+  keys: async s => req((await fstore('readonly')).getAllKeys(range(s))),
+  get: async k => req((await fstore('readonly')).get(k)),
+  clear: async s => req((await fstore('readwrite')).delete(range(s))),
+  clearAll: async () => req((await fstore('readwrite')).clear()),
+  async thin(s) { // apaga uma foto a cada duas
+    const keys = await Frames.keys(s);
+    const t = (await openDB()).transaction('frames', 'readwrite'), st = t.objectStore('frames');
+    keys.forEach((k, i) => { if (i % 2 === 1) st.delete(k); });
+    await new Promise((res, rej) => { t.oncomplete = res; t.onerror = () => rej(t.error); });
+    return Math.ceil(keys.length / 2);
+  },
 };
 
 /* ================= Estado ================= */
@@ -445,6 +466,13 @@ $$('#toolbar [data-sheet]').forEach(b => b.onclick = () => {
   closeSheets();
   if (!wasOpen) { sh.classList.add('open'); b.classList.add('active'); }
 });
+// Ao arrastar um controle, o painel fica transparente para você ver o efeito na imagem
+$$('.sheet input[type=range]').forEach(inp => {
+  const row = inp.closest('.row'), sheet = inp.closest('.sheet');
+  inp.addEventListener('pointerdown', () => { sheet.classList.add('peek'); row.classList.add('live'); });
+});
+const unpeek = () => $$('.sheet.peek').forEach(s => { s.classList.remove('peek'); s.querySelectorAll('.live').forEach(r => r.classList.remove('live')); });
+addEventListener('pointerup', unpeek); addEventListener('pointercancel', unpeek);
 $('#perspective').addEventListener('change', e => el.trace.classList.toggle('persp', e.target.checked));
 $('#rotBtn').onclick = rotate90;
 $('#resetBtn').onclick = () => { fitCorners(); applyTransform(); markDirty(); };
@@ -541,10 +569,11 @@ function showView(v) {
   el.trace.classList.toggle('active', v === 'trace');
 }
 function leaveTrace() {
-  if (TL.on) tlStop(false);
+  const wasRec = TL.on;
   closeSheets(); closeModal(); stopCamera();
   if (S.saved) persist();
   showView('home'); renderHome();
+  if (wasRec) tlStop(true);
 }
 $('#backBtn').onclick = () => history.back();
 addEventListener('popstate', () => {
@@ -657,77 +686,117 @@ function openCompare(r) {
 }
 
 /* ================= Time-lapse ================= */
-const TL = { on: false, frames: [], interval: 2, timer: null, tick: null, start: 0, canvas: null, busy: 0 };
+// As fotos vão direto para o armazenamento (IndexedDB), então a RAM fica livre.
+// Ao passar de TL_MAX fotos, uma a cada duas é descartada e o intervalo dobra.
+// Se o app fechar no meio, a gravação é recuperada ao abrir de novo.
+const TL_MAX = 1500, TL_META = 'traco-tl';
+const TL = { on: false, s: null, base: 2, every: 2, next: 0, count: 0, timer: null, tick: null, start: 0, canvas: null, busy: 0, thinning: false };
+const saveMeta = () => localStorage.setItem(TL_META, JSON.stringify({ s: TL.s, start: TL.start }));
+const clearMeta = () => localStorage.removeItem(TL_META);
+const fmtDur = s => s >= 60 ? `${Math.floor(s / 60)}min${s % 60 ? ' ' + (s % 60) + 's' : ''}` : `${s}s`;
+
 function tlSyncUI() {
-  $$('#tlInterval button').forEach(b => b.classList.toggle('active', +b.dataset.v === TL.interval));
+  $$('#tlInterval button').forEach(b => b.classList.toggle('active', +b.dataset.v === TL.base));
   $('#tlToggle').textContent = TL.on ? 'Parar e gerar vídeo' : 'Iniciar gravação';
   $('#tlToggle').classList.toggle('danger', TL.on); $('#tlToggle').classList.toggle('primary', !TL.on);
-  const perHour = Math.round(3600 / TL.interval / 24);
-  $('#tlEstimate').textContent = `1 hora desenhando vira um vídeo de ${perHour >= 60 ? Math.floor(perHour / 60) + 'min ' + (perHour % 60 ? perHour % 60 + 's' : '') : perHour + 's'}.`;
+  $('#tlEstimate').textContent = `1 hora desenhando vira um vídeo de ${fmtDur(Math.round(3600 / TL.base / 24))}. ` +
+    'Gravações longas são compactadas sozinhas, e o vídeo final fica entre 1 e 2 minutos.';
   $('#recPill').hidden = !TL.on;
 }
 $$('#tlInterval button').forEach(b => b.onclick = () => {
   if (TL.on) return toast('Pare a gravação para mudar o intervalo');
-  TL.interval = +b.dataset.v; tlSyncUI();
+  TL.base = +b.dataset.v; tlSyncUI();
 });
+function tlSchedule() { clearInterval(TL.timer); TL.timer = setInterval(tlGrab, TL.every * 1000); }
 function tlGrab() {
-  const v = el.video; if (!v.videoWidth || document.hidden) return;
+  const v = el.video; if (!TL.on || TL.thinning || !v.videoWidth || document.hidden) return;
   const c = TL.canvas;
   if (!c.width) {
     const s = Math.min(1, 1280 / Math.max(v.videoWidth, v.videoHeight));
     c.width = Math.round(v.videoWidth * s / 2) * 2; c.height = Math.round(v.videoHeight * s / 2) * 2;
   }
   c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  const i = TL.next++, s = TL.s;
   TL.busy++;
-  c.toBlob(b => { TL.busy--; if (b) TL.frames.push(b); }, 'image/jpeg', 0.8);
+  c.toBlob(async b => {
+    try {
+      if (!b) return;
+      await Frames.put(s, i, b); TL.count++;
+      if (TL.on && TL.count >= TL_MAX && !TL.thinning) tlThin();
+    } catch (e) {
+      toast('Sem espaço no celular para continuar gravando. Gerando o vídeo…', 3500);
+      setTimeout(() => TL.on && tlStop(true), 0);
+    } finally { TL.busy--; }
+  }, 'image/jpeg', 0.8);
+}
+async function tlThin() {
+  TL.thinning = true;
+  try {
+    while (TL.busy) await sleep(30);
+    TL.count = await Frames.thin(TL.s);
+    TL.every *= 2; tlSchedule();
+  } finally { TL.thinning = false; }
 }
 function tlTick() {
   const s = Math.floor((Date.now() - TL.start) / 1000);
-  $('#recTime').textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-  $('#recFrames').textContent = `${TL.frames.length} fotos`;
+  $('#recTime').textContent = `${String(Math.floor(s / 3600) ? Math.floor(s / 3600) + ':' : '')}${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  $('#recFrames').textContent = `${TL.count} fotos`;
 }
-function tlStartRec() {
+async function tlStartRec() {
   if (!el.video.videoWidth) return toast('A câmera ainda não está pronta');
   if (typeof MediaRecorder === 'undefined') return toast('Este navegador não grava vídeo');
   TL.canvas = document.createElement('canvas'); TL.canvas.width = 0;
-  TL.frames = []; TL.on = true; TL.start = Date.now();
-  tlGrab(); TL.timer = setInterval(tlGrab, TL.interval * 1000); TL.tick = setInterval(tlTick, 500); tlTick();
+  Object.assign(TL, { on: true, s: uid(), every: TL.base, next: 0, count: 0, start: Date.now() });
+  saveMeta();
+  navigator.storage?.persist?.();
+  tlGrab(); tlSchedule(); TL.tick = setInterval(tlTick, 500); tlTick();
   tlSyncUI(); closeSheets();
   toast('Gravando time-lapse. Agora é só desenhar!');
 }
 async function tlStop(build = true) {
+  if (!TL.on) return;
   clearInterval(TL.timer); clearInterval(TL.tick); TL.on = false; tlSyncUI();
-  if (!build) { TL.frames = []; return; }
-  while (TL.busy) await sleep(50);
-  if (TL.frames.length < 3) { TL.frames = []; return toast('Gravação muito curta para virar vídeo'); }
+  while (TL.busy || TL.thinning) await sleep(50);
+  if (!build) { await Frames.clear(TL.s); clearMeta(); return; }
+  await tlFinish(TL.s);
+}
+async function tlFinish(s) {
+  const keys = await Frames.keys(s);
+  if (keys.length < 3) { await Frames.clear(s); clearMeta(); return toast('Gravação muito curta para virar vídeo'); }
   closeSheets();
   el.modal.dataset.busy = '1';
-  openModal(`<h3>Gerando seu vídeo…</h3><p class="hint">Deixe o app aberto. Isso leva alguns segundos.</p><div class="progress"><div id="tlProg"></div></div>`);
+  openModal(`<h3>Gerando seu vídeo…</h3><p class="hint">Deixe o app aberto. Leva mais ou menos o tempo do vídeo final (${fmtDur(Math.ceil(keys.length / 24) + 1)}).</p><div class="progress"><div id="tlProg"></div></div>`);
   try {
-    const { blob, ext } = await tlBuild(p => { const b = $('#tlProg'); if (b) b.style.width = (p * 100).toFixed(1) + '%'; });
+    const { blob, ext } = await tlBuild(keys, p => { const b = $('#tlProg'); if (b) b.style.width = (p * 100).toFixed(1) + '%'; });
+    await Frames.clear(s); clearMeta();
     delete el.modal.dataset.busy;
     showVideo(blob, ext);
   } catch (e) {
-    delete el.modal.dataset.busy; closeModal(); toast('Erro ao gerar vídeo: ' + e.message, 4000);
+    delete el.modal.dataset.busy; closeModal();
+    toast('Erro ao gerar o vídeo. As fotos continuam guardadas; abra o app de novo para tentar.', 5000);
   }
-  TL.frames = [];
 }
-async function tlBuild(onProgress) {
-  const fps = 24, c = TL.canvas, ctx = c.getContext('2d');
+async function tlBuild(keys, onProgress) {
+  const fps = 24;
   const mime = ['video/mp4;codecs=avc1.42E01E', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
     .find(t => MediaRecorder.isTypeSupported(t));
   if (!mime) throw new Error('formato de vídeo não suportado');
-  const first = await createImageBitmap(TL.frames[0]); ctx.drawImage(first, 0, 0, c.width, c.height); first.close();
+  const load = async i => createImageBitmap(await Frames.get(keys[Math.min(i, keys.length - 1)]));
+  const first = await load(0);
+  const c = document.createElement('canvas'), ctx = c.getContext('2d');
+  c.width = first.width - first.width % 2; c.height = first.height - first.height % 2;
+  ctx.drawImage(first, 0, 0, c.width, c.height); first.close();
   const cs = c.captureStream(fps);
   const rec = new MediaRecorder(cs, { mimeType: mime, videoBitsPerSecond: 8e6 });
   const chunks = []; rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   const stopped = new Promise(r => rec.onstop = r);
   rec.start(1000);
-  const frameMs = 1000 / fps; let next = performance.now();
-  const total = TL.frames.length + Math.round(fps * 1.2);
+  const frameMs = 1000 / fps, total = keys.length + Math.round(fps * 1.2);
+  let next = performance.now(), pending = load(0);
   for (let i = 0; i < total; i++) {
-    const f = TL.frames[Math.min(i, TL.frames.length - 1)];
-    const bmp = await createImageBitmap(f); ctx.drawImage(bmp, 0, 0, c.width, c.height); bmp.close();
+    const bmp = await pending;
+    pending = i + 1 < total ? load(i + 1) : null; // já carrega a próxima enquanto espera
+    ctx.drawImage(bmp, 0, 0, c.width, c.height); bmp.close();
     onProgress(i / total);
     next += frameMs; const wait = next - performance.now(); if (wait > 0) await sleep(wait);
   }
@@ -752,6 +821,19 @@ function showVideo(blob, ext) {
 $('#tlToggle').onclick = () => TL.on ? tlStop(true) : tlStartRec();
 $('#recPill').onclick = () => { if (!S.locked) $('[data-sheet="sheetTimelapse"]').click(); };
 
+/* Recupera uma gravação interrompida (app fechado, celular reiniciado etc.) */
+async function tlRecover() {
+  let m = null; try { m = JSON.parse(localStorage.getItem(TL_META)); } catch { }
+  if (!m) { Frames.clearAll().catch(() => {}); return; }
+  const keys = await Frames.keys(m.s).catch(() => []);
+  if (keys.length < 3) { Frames.clear(m.s).catch(() => {}); clearMeta(); return; }
+  openModal(`<h3>Time-lapse não finalizado</h3>
+    <p class="hint">Uma gravação de ${new Date(m.start).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}, com ${keys.length} fotos, foi interrompida antes de virar vídeo.</p>
+    <div class="actions"><button class="btn danger" id="rDrop">Descartar</button><button class="btn primary" id="rBuild">Gerar vídeo</button></div>`);
+  $('#rBuild').onclick = () => { closeModal(); tlFinish(m.s); };
+  $('#rDrop').onclick = async () => { if (!confirm('Descartar essa gravação?')) return; await Frames.clear(m.s); clearMeta(); closeModal(); };
+}
+
 /* ================= Instalação + offline ================= */
 let installEvt = null;
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('#installBtn').hidden = false; });
@@ -765,3 +847,4 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 history.replaceState({ v: 'home' }, '');
 tlSyncUI();
 renderHome();
+tlRecover();
